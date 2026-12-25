@@ -1,0 +1,2364 @@
+readId,
+            sessionId,
+            turnId: chat,
+            runId: chat,
+            browserId: sessionId,
+            onEvent: (event) => imageEvents.push(event),
+          },
+          () =>
+            ledger
+              .curator({
+                id: 'fixture-vision',
+                configured: true,
+                curate: async (_request, _signal, report) => {
+                  report?.({ id, provider: 'openrouter', model: 'fixture-vision', costUsd: 0.03 });
+                  return { description: 'Synthetic label' };
+                },
+              })
+              .curate({ task: 'vision', instructions: 'Synthetic image input', input: {} }),
+        );
+      assert.equal(imageEvents.length, 2);
+      assert.ok(
+        imageEvents.every(
+          (event) =>
+            event.type === 'provider_usage' &&
+            event.usage.category === 'agent' &&
+            event.usage.operation === 'vision',
+        ),
+      );
+      const imageRows = (
+        await pool.query(
+          'SELECT turn_id,run_id,session_id,browser_id FROM model_usage WHERE owner_id=$1 AND id=ANY($2::text[])',
+          ['owner', imageIds],
+        )
+      ).rows;
+      assert.deepEqual(
+        imageRows,
+        imageIds.map(() => ({
+          turn_id: chat,
+          run_id: chat,
+          session_id: sessionId,
+          browser_id: sessionId,
+        })),
+      );
+      assert.equal(
+        (await pool.query("SELECT count(*)::int AS n FROM model_usage WHERE details ? 'costUsd'"))
+          .rows[0].n,
+        0,
+      );
+      await pool.query('ALTER TABLE turns ADD COLUMN IF NOT EXISTS session_id uuid');
+      const task = randomUUID();
+      const [started, answered, resumed] = [randomUUID(), randomUUID(), randomUUID()];
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,source,prompt,session_id,created_at) VALUES
+          ($1,'owner','task','Compare trains',$4,now()-interval '30 minutes'),
+          ($2,'owner','user','Yes, keep going',$4,now()-interval '10 minutes'),
+          ($3,'owner','resume','Approved action',$4,now()-interval '5 minutes')`,
+        [started, answered, resumed, task],
+      );
+      await pool.query(
+        `INSERT INTO model_usage(id,owner_id,session_id,cost_usd,details,created_at) VALUES
+          ('before-answer','owner',$1,4,'{}',now()-interval '20 minutes'),
+          ('after-answer','owner',$1,0.5,'{}',now()-interval '8 minutes'),
+          ('plan','owner',$1,NULL,'{"estimateUsd":0.25}',now()-interval '4 minutes'),
+          ('other-session','owner',$2,9,'{}',now()-interval '4 minutes'),
+          ('other-owner','other',$1,9,'{}',now()-interval '4 minutes')`,
+        [task, randomUUID()],
+      );
+      assert.deepEqual(await ledger.checkIn(task, started), {
+        budgetUsd: 5,
+        spentUsd: 4.75,
+        planUsd: 0.25,
+      });
+      assert.deepEqual(await ledger.checkIn(task, resumed), {
+        budgetUsd: 5,
+        spentUsd: 0.75,
+        planUsd: 0.25,
+      });
+      const planned = (await app.inject('/api/trust')).json();
+      assert.deepEqual([planned.week.planUsd, planned.month.planUsd], [0.25, 0.25]);
+      const pricings = randomUUID();
+      const [planTurn, localTurn, failedTurn] = [randomUUID(), randomUUID(), randomUUID()];
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,source,prompt,session_id,created_at) VALUES
+          ($1,'owner','user','On the plan',$4,now()-interval '3 minutes'),
+          ($2,'owner','user','On a local model',$4,now()-interval '2 minutes'),
+          ($3,'owner','user','Failed before a reply',$4,now()-interval '1 minute')`,
+        [planTurn, localTurn, failedTurn, pricings],
+      );
+      await pool.query(
+        `INSERT INTO model_usage(id,owner_id,turn_id,cost_usd,details) VALUES
+          ($1,'owner',$4,NULL,'{"estimateUsd":0.2,"status":"succeeded"}'),
+          ($2,'owner',$5,0,'{"status":"succeeded"}'),
+          ($3,'owner',$6,NULL,'{"status":"failed"}')`,
+        [randomUUID(), randomUUID(), randomUUID(), planTurn, localTurn, failedTurn],
+      );
+      assert.deepEqual(
+        (await app.inject(`/api/trust/entries?session=${pricings}`))
+          .json()
+          .entries.map((entry: TrustEntry) => [entry.title, entry.costUsd, entry.pricing ?? null]),
+        [
+          ['Failed before a reply', null, null],
+          ['On a local model', null, 'unpriced'],
+          ['On the plan', null, 'plan'],
+        ],
+      );
+      const unscopedUsage = randomUUID();
+      await ledger.withTurn(resumed, () =>
+        ledger
+          .curator({
+            id: 'fixture-review',
+            configured: true,
+            curate: async (_request, _signal, report) => {
+              report?.({ id: unscopedUsage, model: 'fixture-review', costUsd: 0.1 });
+              return {};
+            },
+          })
+          .curate({ task: 'review', instructions: 'Synthetic review', input: {} }),
+      );
+      assert.deepEqual(await ledger.checkIn(task, resumed), {
+        budgetUsd: 5,
+        spentUsd: 0.85,
+        planUsd: 0.25,
+      });
+      await pool.query('DELETE FROM model_usage WHERE id=$1', [unscopedUsage]);
+      const preprocessing = randomUUID();
+      await pool.query(
+        `INSERT INTO model_usage(id,owner_id,cost_usd,details,created_at)
+         VALUES($1,'owner',0.4,'{"operation":"transcribe"}',now()-interval '31 minutes')`,
+        [preprocessing],
+      );
+      const attribution = await pool.connect();
+      try {
+        await ledger.attributeMediaUsage(attribution, [preprocessing], started);
+        await ledger.attributeMediaUsage(attribution, [preprocessing], resumed);
+      } finally {
+        attribution.release();
+      }
+      assert.deepEqual(await ledger.checkIn(task, started), {
+        budgetUsd: 5,
+        spentUsd: 5.15,
+        planUsd: 0.25,
+      });
+      assert.equal(
+        (await pool.query('SELECT turn_id FROM model_usage WHERE id=$1', [preprocessing])).rows[0]
+          .turn_id,
+        started,
+      );
+      assert.deepEqual(await ledger.checkIn(task, resumed), {
+        budgetUsd: 5,
+        spentUsd: 0.75,
+        planUsd: 0.25,
+      });
+
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,source,prompt,session_id,created_at)
+         VALUES($1,'owner','task','Also compare buses',$2,now()-interval '6 minutes')`,
+        [randomUUID(), task],
+      );
+      assert.deepEqual(await ledger.checkIn(task, resumed), {
+        budgetUsd: 5,
+        spentUsd: 0.25,
+        planUsd: 0.25,
+      });
+      const limits = async (payload: object) =>
+        (await app.inject({ method: 'PUT', url: '/api/trust/limit', payload })).json();
+      assert.deepEqual(await limits({ taskUsd: 20 }), { limit: null, taskUsd: 20 });
+      assert.equal((await ledger.checkIn(task, resumed))?.budgetUsd, 20);
+      assert.deepEqual(await limits({ taskUsd: null, monthlyUsd: 30 }), {
+        limit: { monthlyUsd: 30, reached: false },
+        taskUsd: null,
+      });
+      assert.equal(await ledger.checkIn(task, resumed), undefined);
+      const speechLedger = createLedger({ pool, ownerId: 'speech-owner' });
+      await pool.query(
+        "INSERT INTO spending_limits(owner_id,monthly_usd) VALUES('speech-owner',1)",
+      );
+      let transcriptionRequests = 0;
+      let speechReady = false;
+      const speech = speechLedger.speech({
+        id: 'fixture',
+        configured: false,
+        get transcriptionConfigured() {
+          return speechReady;
+        },
+        async synthesize() {
+          throw new Error('Not used.');
+        },
+        async transcribe(_audio, _signal, report) {
+          transcriptionRequests++;
+          const usage = {
+            id: randomUUID(),
+            provider: 'fixture',
+            category: 'agent' as const,
+            operation: 'transcribe',
+            model: 'fixture',
+            status: 'succeeded' as const,
+            durationMs: 1,
+            costUsd: 0.6,
+          };
+          report?.(usage);
+          report?.(usage);
+          return 'Synthetic transcript';
+        },
+      });
+      const { createSpeech } = await import('../src/server/speech.ts');
+      const service = createSpeech(speech);
+      const audio = { bytes: new Uint8Array([1]), mimeType: 'audio/ogg', name: 'voice.ogg' };
+      await assert.rejects(service.transcribe(audio));
+      speechReady = true;
+      await speechLedger.withTurn(chat, () => service.transcribe(audio));
+      speechReady = false;
+      await assert.rejects(service.transcribe(audio));
+      assert.equal(transcriptionRequests, 1);
+      speechReady = true;
+      await service.transcribe(audio);
+      assert.equal(await speechLedger.limitReached(), true);
+      await service.transcribe(audio);
+      assert.equal(transcriptionRequests, 3);
+      const billedSpeech = await pool.query(
+        "SELECT count(*)::int AS n,sum(cost_usd::numeric)::float8 AS spent FROM model_usage WHERE owner_id='speech-owner'",
+      );
+      assert.deepEqual(billedSpeech.rows[0], { n: 3, spent: 1.8 });
+      assert.equal(
+        (
+          await pool.query(
+            "SELECT count(*)::int AS n FROM model_usage WHERE owner_id='speech-owner' AND turn_id IS NOT NULL",
+          )
+        ).rows[0].n,
+        0,
+      );
+      await ledger.setLimits({ monthlyUsd: null });
+      const late = await agent.open({
+        ...fakeExecution(conversation, chat),
+        systemPrompt: 'Synthetic prompt',
+        tools: [],
+        workspace: fakeWorkspace().open({
+          threadId: conversation,
+          workspacePath: '/fixture/workspace',
+          signal: new AbortController().signal,
+        }),
+        runTool: (_name, _params, run) => run(),
+        shouldStop: () => false,
+        onEvent() {},
+      });
+      const beforeReset = (await pool.query('SELECT id FROM model_usage')).rows.map(
+        (row) => row.id,
+      );
+      await pool.query('DELETE FROM turns WHERE id=$1', [chat]);
+      await late.prompt('Synthetic model usage after reset', []);
+      assert.deepEqual(
+        (
+          await pool.query(
+            'SELECT owner_id,turn_id,cost_usd FROM model_usage WHERE NOT(id=ANY($1::text[])) ORDER BY cost_usd',
+            [beforeReset],
+          )
+        ).rows,
+        [
+          { owner_id: 'owner', turn_id: null, cost_usd: 0.1 },
+          { owner_id: 'owner', turn_id: null, cost_usd: 0.4 },
+        ],
+      );
+      await late.dispose();
+      const attributionLedger = createLedger({ pool, ownerId: 'usage-owner' });
+      const empty = await attributionLedger.read();
+      assert.equal(empty.month.planUsage, false);
+      assert.equal(empty.month.unpriced, false);
+      const [subscriptionTurn, mixedTurn, unpricedTurn, freeTurn, legacyTurn] = Array.from(
+        { length: 5 },
+        () => randomUUID(),
+      );
+      await pool.query(
+        `INSERT INTO turns(id,owner_id,source,prompt,session_id) VALUES
+          ($1,'usage-owner','task','Synthetic plan task',$1),
+          ($2,'usage-owner','task','Synthetic mixed task',$2),
+          ($3,'usage-owner','task','Synthetic unpriced task',$3),
+          ($4,'usage-owner','task','Synthetic local task',$4),
+          ($5,'usage-owner','task','Synthetic legacy task',$5)`,
+        [subscriptionTurn, mixedTurn, unpricedTurn, freeTurn, legacyTurn],
+      );
+      for (const costUsd of [0.2, 0]) {
+        await pool.query(
+          `INSERT INTO model_usage(id,owner_id,turn_id,cost_usd,details) VALUES
+            ('usage-charged-estimate','usage-owner',$1,$2,'{"provider":"openai","model":"fixture-priced","estimateUsd":0.6,"status":"succeeded"}')`,
+          [freeTurn, costUsd],
+        );
+        const charged = await attributionLedger.read();
+        assert.equal(charged.month.planUsage, false);
+        assert.equal(charged.month.unpriced, costUsd === 0);
+        assert.equal(charged.month.spentUsd, costUsd);
+        assert.deepEqual(charged.entries[0]!.models, [
+          { provider: 'openai', model: 'fixture-priced', billing: 'api' },
+        ]);
+        await pool.query("DELETE FROM model_usage WHERE id='usage-charged-estimate'");
+      }
+      await pool.query(
+        `INSERT INTO model_usage(id,owner_id,turn_id,cost_usd,details) VALUES
+          ('usage-plan-a','usage-owner',$1,NULL,'{"provider":"openai-codex","model":"fixture-plan","estimateUsd":null,"status":"succeeded"}'),
+          ('usage-plan-b','usage-owner',$1,NULL,'{"provider":"openai-codex","model":"fixture-plan","estimateUsd":0.6,"status":"succeeded"}')`,
+        [subscriptionTurn],
+      );
+      const planOnly = await attributionLedger.read();
+      assert.equal(planOnly.month.planUsage, true);
+      assert.equal(planOnly.month.unpriced, true);
+      assert.equal(planOnly.month.planUsd, 0.6);
+      assert.equal(planOnly.month.spentUsd, 0);
+      assert.deepEqual(
+        planOnly.entries.map((entry) => [entry.id, entry.costUsd, entry.models]),
+        [
+          [
+            subscriptionTurn,
+            null,
+            [{ provider: 'openai-codex', model: 'fixture-plan', billing: 'plan' }],
+          ],
+        ],
+      );
+      await pool.query(
+        `INSERT INTO model_usage(id,owner_id,turn_id,cost_usd,details) VALUES
+          ('usage-mixed-api','usage-owner',$1,0.2,'{"provider":"openai","model":"fixture-shared"}'),
+          ('usage-mixed-plan','usage-owner',$1,NULL,'{"provider":"openai","model":"fixture-shared","estimateUsd":0.4}'),
+          ('usage-unpriced','usage-owner',$2,NULL,'{"provider":"compatible","model":"fixture-unknown-price","status":"succeeded"}'),
+          ('usage-free','usage-owner',$3,0,'{"provider":"compatible","model":"fixture-local","status":"succeeded"}'),
+          ('usage-legacy','usage-owner',$4,0.1,'{}'),
+          ('usage-foreign','other',$1,9,'{"provider":"foreign","model":"foreign-model"}')`,
+        [mixedTurn, unpricedTurn, freeTurn, legacyTurn],
+      );
+      await pool.query(
+        `INSERT INTO app_actions(owner_id,turn_id,action,basis)
+          VALUES('other',$1,'FOREIGN_ACTION','{"kind":"read"}')`,
+        [mixedTurn],
+      );
+      const attributed = await attributionLedger.read();
+      assert.equal(attributed.month.planUsage, true);
+      assert.equal(attributed.month.unpriced, true);
+      assert.equal(Math.round(attributed.month.spentUsd * 100), 30);
+      assert.equal(attributed.entries.length, 5);
+      const mixed = attributed.entries.find((entry) => entry.id === mixedTurn)!;
+      assert.equal(mixed.costUsd, 0.2);
+      assert.deepEqual(mixed.actions, []);
+      assert.deepEqual(mixed.models, [
+        { provider: 'openai', model: 'fixture-shared', billing: 'api' },
+        { provider: 'openai', model: 'fixture-shared', billing: 'plan' },
+      ]);
+      assert.deepEqual(attributed.entries.find((entry) => entry.id === unpricedTurn)!.models, [
+        { provider: 'compatible', model: 'fixture-unknown-price', billing: 'api' },
+      ]);
+      assert.equal(attributed.entries.find((entry) => entry.id === freeTurn)!.costUsd, null);
+      assert.equal(attributed.entries.find((entry) => entry.id === freeTurn)!.pricing, 'unpriced');
+      assert.deepEqual(attributed.entries.find((entry) => entry.id === legacyTurn)!.models, [
+        { provider: null, model: null, billing: 'api' },
+      ]);
+      assert.deepEqual(await attributionLedger.checkIn(subscriptionTurn!, subscriptionTurn!), {
+        budgetUsd: 5,
+        spentUsd: 0.6,
+        planUsd: 0.6,
+      });
+      await attributionLedger.setLimits({ monthlyUsd: 1 });
+      assert.equal(await attributionLedger.limitReached(), false);
+    } finally {
+      await app.close();
+      await pool.end();
+      await admin.query(`DROP SCHEMA ${schema} CASCADE`);
+      await admin.end();
+    }
+  },
+);
+
+test('managed uploads retain the selected account across separate operation sessions', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'nod-integration-uploads-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const uploads: Array<Record<string, unknown>> = [];
+  const proxy = createComposioProxy({
+    keyStore: installationKeyStore,
+    checkpoint: fixtureIdentityCheckpoint,
+    dataRoot: root,
+    ownerId: 'owner',
+    url: 'https://proxy.example.test',
+    request: async (input, init) => {
+      const request = new Request(input, init);
+      const url = new URL(request.url);
+      assert.equal(url.origin, 'https://proxy.example.test');
+      assert.ok(request.headers.has('x-nod-signature'));
+      assert.equal(request.headers.has('x-api-key'), false);
+      if (url.pathname === '/v2/access/enroll')
+        return Response.json({ state: 'enabled', userId: proxy.userId });
+      if (url.pathname === '/v2/api/v3.1/toolkits')
+        return Response.json({ items: [], next_cursor: null });
+      if (
+        url.pathname === '/v2/api/v3.1/tool_router/session' ||
+        url.pathname === '/v2/api/v3.1/tool_router/session/trs_private_metered'
+      )
+        return Response.json({
+          session_id: 'trs_private_metered',
+          mcp: { type: 'http', url: 'https://proxy.example.test/unsupported-mcp' },
+          config: {
+            user_id: proxy.userId,
+            toolkits: { enabled: ['gmail'] },
+            connected_accounts: { gmail: ['ca_private_first', 'ca_private_second'] },
+          },
+          config_version: 1,
+        });
+      assert.equal(url.pathname, '/v2/files/upload');
+      const body = (await request.json()) as Record<string, unknown>;
+      uploads.push(body);
+      assert.equal(body.sessionId, 'trs_private_metered');
+      assert.equal(body.action, 'GMAIL_SEND_EMAIL');
+      assert.equal(body.data, 'AP/+CkGA');
+      return Response.json({
+        name: body.name,
+        mimetype: body.mimeType,
+        s3key: 'nod-file.private-owned-capability',
+      });
+    },
+  });
+  await proxy.initialize();
+  const provider = createComposioProvider({ proxy });
+  const file = {
+    name: 'private-attachment.bin',
+    mimeType: 'application/octet-stream',
+    bytes: Uint8Array.from([0, 255, 254, 10, 65, 128]),
+  };
+  for (const [session, account] of [
+    [await provider.createSession('owner', { gmail: 'ca_private_first' }), 'ca_private_first'],
+    [await provider.createSession('owner', { gmail: 'ca_private_second' }), 'ca_private_second'],
+  ] as const)
+    assert.deepEqual(
+      await session.upload!('GMAIL_SEND_EMAIL', file, new AbortController().signal, account),
+      {
+        name: file.name,
+        mimetype: file.mimeType,
+        s3key: 'nod-file.private-owned-capability',
+      },
+    );
+  assert.deepEqual(
+    uploads.map((upload) => upload.accountId),
+    ['ca_private_first', 'ca_private_second'],
+  );
+});
+
+function inboxPollFixture<M extends 'pollInbox' | 'inboxSnippets' | 'inboxThreads' = 'pollInbox'>(
+  t: TestContext,
+  respond: (
+    input: Parameters<Composio['tools']['proxyExecute']>[0],
+    signal: AbortSignal,
+  ) => unknown,
+  method: M = 'pollInbox' as M,
+  backoff = false,
+) {
+  const client = new Composio({
+    apiKey: 'fixture-key-never-live',
+    baseURL: 'https://proxy.fixture.invalid',
+    allowTracking: false,
+    disableVersionCheck: true,
+    fileUploadDirs: false,
+  });
+  t.mock.method(client.getClient().toolkits, 'list', async () => ({
+    items: [],
+    next_cursor: null,
+  }));
+  t.mock.method(
+    client.tools,
+    'proxyExecute',
+    async (
+      input: Parameters<Composio['tools']['proxyExecute']>[0],
+      options: { signal: AbortSignal },
+    ) => {
+      assert.equal(input.connectedAccountId, 'inbox-account');
+      assert.equal(input.method, 'GET');
+      assert.equal(new URL(input.endpoint).origin, 'https://gmail.googleapis.com');
+      assert.ok(options.signal instanceof AbortSignal);
+      return respond(input, options.signal);
+    },
+  );
+  return createComposioProvider({
+    proxy: composioProxyFixture(client),
+    ...(backoff ? {} : { inboxRetryDelay: () => 0 }),
+  })[method]!;
+}
+
+test('Composio inbox polling rejects cancellation and invalid metadata after partial progress', async (t) => {
+  let deadline = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', () => {
+    deadline = new AbortController();
+    return deadline.signal;
+  });
+  let external = new AbortController();
+  let failure: 'cancel' | 'invalid' | 'identity' | 'unlabeled' | 'none' = 'cancel';
+  const poll = inboxPollFixture(t, (input, signal) => {
+    if (input.endpoint.endsWith('/history'))
+      return {
+        status: 200,
+        data: {
+          historyId: '200',
+          history: [{ messagesAdded: ['m0', 'm1'].map((id) => ({ message: { id } })) }],
+        },
+      };
+    const id = input.endpoint.split('/').at(-1)!;
+    if (id === 'm1' && failure === 'cancel') {
+      deadline.abort(new DOMException('Fixture deadline', 'TimeoutError'));
+      external.abort();
+      signal.throwIfAborted();
+    }
+    return {
+      status: 200,
+      data: {
+        id: id === 'm1' && failure === 'identity' ? 'other-message' : id,
+        threadId: `thread-${id}`,
+        internalDate: id === 'm1' && failure === 'invalid' ? 'invalid' : '1790769600000',
+        ...(id === 'm1' && failure === 'unlabeled' ? {} : { labelIds: ['INBOX'] }),
+        payload: { headers: [] },
+      },
+    };
+  });
+  const cursor = JSON.stringify({ accountId: 'inbox-account', historyId: '100' });
+  await assert.rejects(poll('inbox-account', cursor, external.signal), { name: 'AbortError' });
+  external = new AbortController();
+  for (const invalid of ['invalid', 'identity'] as const) {
+    failure = invalid;
+    await assert.rejects(poll('inbox-account', cursor, external.signal));
+  }
+  failure = 'none';
+  const recovered = await poll('inbox-account', cursor, external.signal);
+  assert.deepEqual(
+    recovered.messages.map(({ id }) => id),
+    ['m0', 'm1'],
+  );
+  assert.equal(recovered.hasMore, false);
+  assert.equal(JSON.parse(recovered.cursor).historyId, '200');
+  failure = 'unlabeled';
+  const unlabeled = await poll('inbox-account', cursor, external.signal);
+  assert.deepEqual(
+    unlabeled.messages.map(({ id }) => id),
+    ['m0'],
+  );
+  assert.equal(unlabeled.hasMore, false);
+  assert.equal(JSON.parse(unlabeled.cursor).historyId, '200');
+});
+
+test('Composio inbox polling retains completed messages when a later Gmail read is temporarily unavailable', async (t) => {
+  const diagnostics: string[] = [];
+  t.mock.method(console, 'warn', (value: string) => diagnostics.push(value));
+  let unavailable = true;
+  let historyReads = 0;
+  let failedMessageReads = 0;
+  const poll = inboxPollFixture(t, (input) => {
+    if (input.endpoint.endsWith('/history')) {
+      historyReads++;
+      return {
+        status: 200,
+        data: {
+          historyId: '200',
+          history: [{ messagesAdded: ['m0', 'm1'].map((id) => ({ message: { id } })) }],
+        },
+      };
+    }
+    const id = input.endpoint.split('/').at(-1)!;
+    if (id === 'm1') {
+      failedMessageReads++;
+      if (unavailable) return { status: 503, data: { error: 'service_unavailable' } };
+    }
+    return {
+      status: 200,
+      data: {
+        id,
+        threadId: `thread-${id}`,
+        internalDate: '1790769600000',
+        labelIds: ['INBOX'],
+        payload: { headers: [] },
+      },
+    };
+  });
+  const first = await poll(
+    'inbox-account',
+    JSON.stringify({ accountId: 'inbox-account', historyId: '100' }),
+    new AbortController().signal,
+  );
+  assert.deepEqual(
+    first.messages.map(({ id }) => id),
+    ['m0'],
+  );
+  assert.equal(first.hasMore, true);
+  assert.equal(first.retryAfterMs, 60_000);
+  assert.deepEqual(JSON.parse(first.cursor), {
+    accountId: 'inbox-account',
+    historyId: '100',
+    pending: ['m1'],
+    finalHistoryId: '200',
+  });
+  assert.equal(failedMessageReads, 3);
+  unavailable = false;
+  const second = await poll('inbox-account', first.cursor, new AbortController().signal);
+  assert.deepEqual(
+    second.messages.map(({ id }) => id),
+    ['m1'],
+  );
+  assert.equal(second.hasMore, false);
+  assert.equal(second.retryAfterMs, undefined);
+  assert.equal(JSON.parse(second.cursor).historyId, '200');
+  assert.equal(historyReads, 1);
+  assert.doesNotMatch(diagnostics.join(' '), /m0|m1|inbox-account/);
+});
+
+test('Composio inbox polling shares a bounded retry budget across Gmail reads', async (t) => {
+  let historyReads = 0;
+  let firstReads = 0;
+  let secondReads = 0;
+  const poll = inboxPollFixture(t, (input) => {
+    if (input.endpoint.endsWith('/history')) {
+      historyReads++;
+      if (historyReads === 1) return { status: 503, data: {} };
+      return {
+        status: 200,
+        data: {
+          historyId: '200',
+          history: [{ messagesAdded: ['m0', 'm1'].map((id) => ({ message: { id } })) }],
+        },
+      };
+    }
+    const id = input.endpoint.split('/').at(-1)!;
+    if (id === 'm0') {
+      firstReads++;
+      if (firstReads === 1) return { status: 503, data: {} };
+    } else {
+      secondReads++;
+      return { status: 503, data: {} };
+    }
+    return {
+      status: 200,
+      data: {
+        id,
+        threadId: `thread-${id}`,
+        internalDate: '1790769600000',
+        labelIds: ['INBOX'],
+        payload: { headers: [] },
+      },
+    };
+  });
+  const result = await poll(
+    'inbox-account',
+    JSON.stringify({ accountId: 'inbox-account', historyId: '100' }),
+    new AbortController().signal,
+  );
+  assert.deepEqual(
+    result.messages.map(({ id }) => id),
+    ['m0'],
+  );
+  assert.equal(result.retryAfterMs, 60_000);
+  assert.deepEqual([historyReads, firstReads, secondReads], [2, 2, 1]);
+});
+
+test('Composio inbox polling defers proxy refusals, retries provider errors and cancels backoff', async (t) => {
+  for (const [status, code, retryAfterMs] of [
+    [429, 'public_budget_exceeded', 300_000],
+    [429, 'rate_limited', 60_000],
+    [429, 'installation_busy', 60_000],
+    [503, 'service_unavailable', 60_000],
+    [503, 'security_service_unavailable', 60_000],
+  ] as const) {
+    let requests = 0;
+    const poll = inboxPollFixture(t, () => {
+      requests++;
+      throw APIError.generate(status, { error: code }, undefined, new Headers());
+    });
+    await assert.rejects(
+      poll('inbox-account', null, new AbortController().signal),
+      (error: unknown) => {
+        assert.ok(error instanceof IntegrationInboxTransientError);
+        assert.equal(error.status, status);
+        assert.equal(error.code, code);
+        assert.equal(error.retryAfterMs, retryAfterMs);
+        return true;
+      },
+    );
+    assert.equal(requests, 1);
+  }
+
+  for (const [status, code] of [
+    [429, 'rate_limited'],
+    [503, 'service_unavailable'],
+  ] as const) {
+    let providerRequests = 0;
+    const providerPoll = inboxPollFixture(t, () => {
+      providerRequests++;
+      if (providerRequests === 1) return { status, data: { error: code } };
+      return { status: 200, data: { historyId: '200' } };
+    });
+    const recovered = await providerPoll('inbox-account', null, new AbortController().signal);
+    assert.equal(JSON.parse(recovered.cursor).historyId, '200');
+    assert.equal(providerRequests, 2);
+  }
+
+  const controller = new AbortController();
+  let cancelledRequests = 0;
+  const cancellationPoll = inboxPollFixture(
+    t,
+    () => {
+      cancelledRequests++;
+      setTimeout(() => controller.abort(), 25);
+      return { status: 503, data: {} };
+    },
+    'pollInbox',
+    true,
+  );
+  await assert.rejects(cancellationPoll('inbox-account', null, controller.signal), {
+    name: 'AbortError',
+  });
+  assert.equal(cancelledRequests, 1);
+});
+
+test('Composio inbox polling reports a transient failure when no message can be read', async (t) => {
+  let reads = 0;
+  const poll = inboxPollFixture(t, () => {
+    reads++;
+    return { status: 503, data: {} };
+  });
+  await assert.rejects(
+    poll('inbox-account', null, new AbortController().signal),
+    (error: unknown) => {
+      assert.ok(error instanceof IntegrationInboxTransientError);
+      assert.equal(error.status, 503);
+      assert.equal(error.retryAfterMs, 60_000);
+      return true;
+    },
+  );
+  assert.equal(reads, 3);
+});
+
+test('Composio inbox polling reads past a message with a very long or very large header set', async (t) => {
+  const recipients = Array.from({ length: 400 }, (_, index) => `person${index}@example.test`);
+  const received = Array.from({ length: 230 }, (_, index) => ({
+    name: 'Received',
+    value: `from relay${index}.example.test by relay${index + 1}.example.test`,
+  }));
+  const shapes = {
+    long: [
+      { name: 'To', value: recipients.join(', ') },
+      { name: 'From', value: 'Sender <sender@example.test>' },
+      { name: 'Subject', value: 'Long recipient list' },
+    ],
+    many: [
+      ...received,
+      { name: 'From', value: 'Sender <sender@example.test>' },
+      { name: 'Subject', value: 'Long relay chain' },
+    ],
+  };
+  for (const [shape, headers] of Object.entries(shapes)) {
+    const poll = inboxPollFixture(t, (input) => {
+      if (input.endpoint.endsWith('/history'))
+        return {
+          status: 200,
+          data: {
+            historyId: '200',
+            history: [{ messagesAdded: ['m0', 'm1', 'm2'].map((id) => ({ message: { id } })) }],
+          },
+        };
+      const id = input.endpoint.split('/').at(-1)!;
+      return {
+        status: 200,
+        data: {
+          id,
+          threadId: `thread-${id}`,
+          internalDate: '1790769600000',
+          labelIds: ['INBOX'],
+          payload: {
+            headers: id === 'm1' ? headers : [{ name: 'Subject', value: `Plain ${id}` }],
+          },
+        },
+      };
+    });
+    const cursor = JSON.stringify({ accountId: 'inbox-account', historyId: '100' });
+    const result = await poll('inbox-account', cursor, new AbortController().signal);
+    assert.deepEqual(
+      result.messages.map(({ id, subject }) => [id, subject]),
+      [
+        ['m0', 'Plain m0'],
+        ['m1', headers.at(-1)!.value],
+        ['m2', 'Plain m2'],
+      ],
+      shape,
+    );
+    assert.equal(result.hasMore, false, shape);
+    assert.equal(JSON.parse(result.cursor).historyId, '200', shape);
+  }
+});
+
+test('Composio inbox failure diagnostics keep private provider detail out of logs', async (t) => {
+  const diagnostics: Array<Record<string, unknown>> = [];
+  t.mock.method(console, 'warn', (value: string) => {
+    diagnostics.push(JSON.parse(value));
+  });
+  let failure: unknown = {
+    status: 503,
+    data: { error: 'private-provider-token', headers: { Authorization: 'private-key' } },
+  };
+  const poll = inboxPollFixture(t, (input) => {
+    if (input.endpoint.endsWith('/history'))
+      return {
+        status: 200,
+        data: {
+          historyId: '200',
+          history: [{ messagesAdded: [{ message: { id: 'private-message-id' } }] }],
+        },
+      };
+    if (failure instanceof Error) throw failure;
+    return failure;
+  });
+  const cursor = JSON.stringify({ accountId: 'inbox-account', historyId: '100' });
+  await assert.rejects(poll('inbox-account', cursor, new AbortController().signal));
+  failure = {
+    status: 200,
+    data: {
+      id: 'private-message-id',
+      threadId: 'private-thread-id',
+      internalDate: '1790769600000',
+      labelIds: ['INBOX'],
+      payload: {
+        headers: [{ name: 'private-header-name', value: { detail: 'private-header-value' } }],
+      },
+    },
+  };
+  await assert.rejects(poll('inbox-account', cursor, new AbortController().signal));
+  failure = Object.assign(new Error('private-provider-error'), {
+    status: 429,
+    headers: { Authorization: 'private-key' },
+  });
+  await assert.rejects(poll('inbox-account', cursor, new AbortController().signal));
+  assert.equal(diagnostics.length, 3);
+  assert.doesNotMatch(JSON.stringify(diagnostics), /private|inbox-account|Authorization|https?:/);
+});
+
+test('connected provider cancellation reaches session creation, search, schemas, and execution', async (t) => {
+  const client = new Composio({
+    apiKey: 'fixture-key-never-live',
+    baseURL: 'https://proxy.fixture.invalid',
+    allowTracking: false,
+    disableVersionCheck: true,
+    fileUploadDirs: false,
+  });
+  t.mock.method(client.getClient().toolkits, 'list', async () => ({
+    items: [],
+    next_cursor: null,
+  }));
+  let phase = '';
+  let started = () => {};
+  const requests: AbortSignal[] = [];
+  const block = (signal?: AbortSignal) => {
+    assert.ok(signal);
+    requests.push(signal);
+    return new Promise<never>((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      started();
+    });
+  };
+  const managed = {
+    sessionId: 'fixture-session',
+    search: async (_input: unknown, options: { signal?: AbortSignal }) => {
+      if (phase === 'search') return block(options.signal);
+      return {
+        success: true,
+        error: null,
+        toolSchemas: {
+          GMAIL_FETCH_EMAILS: {
+            toolSlug: 'GMAIL_FETCH_EMAILS',
+            toolkit: 'gmail',
+            hasFullSchema: false,
+            schemaRef: {
+              tool: 'COMPOSIO_GET_TOOL_SCHEMAS',
+              args: { toolSlugs: ['GMAIL_FETCH_EMAILS'] },
+            },
+          },
+        },
+        results: [],
+      };
+    },
+    execute: async (
+      _action: string,
+      _args: unknown,
+      account: { account: string },
+      options: { signal?: AbortSignal; maxRetries?: number },
+    ) => {
+      assert.equal(account.account, 'fixture-account');
+      assert.equal(options.maxRetries, 0);
+      return block(options.signal);
+    },
+  };
+  t.mock.method(
+    client.sessions,
+    'create',
+    async (_owner: string, _input: unknown, options: { signal?: AbortSignal }) =>
+      phase === 'create' ? block(options.signal) : managed,
+  );
+  t.mock.method(
+    client.getClient().toolRouter.session,
+    'executeMeta',
+    async (_id: string, _input: unknown, options: { signal?: AbortSignal }) =>
+      block(options.signal),
+  );
+  const provider = createComposioProvider({ proxy: composioProxyFixture(client) });
+  const session = await provider.createSession('fixture-owner', { gmail: ['fixture-account'] });
+  for (const [name, run] of [
+    ['create', (signal: AbortSignal) => provider.createSession('fixture-owner', {}, signal)],
+    ['search', (signal: AbortSignal) => session.search('email', signal)],
+    ['schema', (signal: AbortSignal) => session.search('email', signal)],
+    [
+      'execute',
+      (signal: AbortSignal) => session.execute('GMAIL_FETCH_EMAILS', {}, 'fixture-account', signal),
+    ],
+  ] as const) {
+    phase = name;
+    const waiting = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    const controller = new AbortController();
+    const result = assert.rejects(run(controller.signal), { name: 'AbortError' });
+    await waiting;
+    controller.abort();
+    await result;
+    assert.equal(requests.at(-1)?.aborted, true);
+    const count = requests.length;
+    await assert.rejects(run(controller.signal), { name: 'AbortError' });
+    assert.equal(requests.length, count);
+  }
+  assert.equal(requests.length, 4);
+});
+
+test('discovered requests identify Nod, follow redirects only to checked public addresses and drop credentials across origins', async () => {
+  const { PassThrough } = await import('node:stream');
+  const { EventEmitter } = await import('node:events');
+  const sent: Array<{ url: string; authorization?: string }> = [];
+  const routes: Record<string, { status: number; location?: string }> = {
+    'https://api.fixture.example/start': {
+      status: 302,
+      location: 'https://files.fixture.example/data',
+    },
+    'https://files.fixture.example/data': { status: 200 },
+    'https://api.fixture.example/private': {
+      status: 307,
+      location: 'https://internal.fixture.example/',
+    },
+    'https://api.fixture.example/item': {
+      status: 301,
+      location: 'https://api.fixture.example/items/1',
+    },
+    'https://api.fixture.example/items/1': { status: 200 },
+    'https://api.fixture.example/broken': { status: 302, location: 'https://[' },
+  };
+  const methods: string[] = [];
+  const agents: Array<string | undefined> = [];
+  const request = ((
+    url: URL,
+    options: { method: string; headers: Record<string, string> },
+    callback: (incoming: unknown) => void,
+  ) => {
+    methods.push(options.method);
+    agents.push(options.headers['user-agent']);
+    sent.push({ url: url.href, authorization: options.headers.authorization });
+    const route = routes[url.href]!;
+    const incoming = Object.assign(new PassThrough(), {
+      statusCode: route.status,
+      headers: route.location ? { location: route.location } : { 'content-type': 'text/plain' },
+    });
+    queueMicrotask(() => {
+      callback(incoming);
+      incoming.end(route.status === 200 ? 'synthetic file' : '');
+    });
+    return Object.assign(new EventEmitter(), { end() {} });
+  }) as unknown as NonNullable<Parameters<typeof safeRemoteFetch>[2]>['request'];
+  const validate = async (value: string) => {
+    const url = new URL(value);
+    if (url.hostname === 'internal.fixture.example')
+      throw new Error('Private network destinations are blocked.');
+    return { url, address: '93.184.216.34' };
+  };
+  const response = await safeRemoteFetch(
+    'https://api.fixture.example/start',
+    { headers: { authorization: 'Bearer synthetic-token' } },
+    { validate, request },
+  );
+  assert.equal(await response.text(), 'synthetic file');
+  assert.deepEqual(sent, [
+    { url: 'https://api.fixture.example/start', authorization: 'Bearer synthetic-token' },
+    { url: 'https://files.fixture.example/data', authorization: undefined },
+  ]);
+  assert.equal(agents.length, 2);
+  for (const agent of agents) assert.match(agent ?? '', /^nod\/\S+$/);
+  agents.length = 0;
+  await safeRemoteFetch(
+    'https://files.fixture.example/data',
+    { headers: { 'User-Agent': 'synthetic-client/2.0' } },
+    { validate, request },
+  );
+  assert.deepEqual(agents, ['synthetic-client/2.0']);
+  await assert.rejects(
+    safeRemoteFetch(
+      'https://api.fixture.example/private',
+      { method: 'POST', body: '{}' },
+      { validate, request },
+    ),
+    /Private network/,
+  );
+  methods.length = 0;
+  await safeRemoteFetch(
+    'https://api.fixture.example/item',
+    { method: 'DELETE' },
+    { validate, request },
+  );
+  assert.deepEqual(methods, ['DELETE', 'DELETE']);
+  await assert.rejects(
+    safeRemoteFetch('https://api.fixture.example/broken', {}, { validate, request }),
+    /invalid address/,
+  );
+});
+
+test('discovered requests stay open while data arrives and end after ten silent minutes', async (t) => {
+  const { PassThrough } = await import('node:stream');
+  const { EventEmitter } = await import('node:events');
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const controller = new AbortController();
+    setTimeout(
+      () =>
+        controller.abort(
+          new DOMException('The operation was aborted due to timeout', 'TimeoutError'),
+        ),
+      ms,
+    );
+    return controller.signal;
+  });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const streams: InstanceType<typeof PassThrough>[] = [];
+  const request = ((
+    url: URL,
+    options: { signal: AbortSignal },
+    callback: (incoming: unknown) => void,
+  ) => {
+    const moved = url.pathname === '/moved';
+    const outbound = Object.assign(new EventEmitter(), { end() {} });
+    const incoming = Object.assign(new PassThrough(), {
+      statusCode: moved ? 307 : 200,
+      headers: moved
+        ? { location: '/' }
+        : {
+            'content-type':
+              url.pathname === '/export' ? 'application/octet-stream' : 'text/event-stream',
+          },
+    });
+    options.signal.addEventListener(
+      'abort',
+      () => outbound.emit('error', new DOMException('The operation was aborted', 'AbortError')),
+      { once: true },
+    );
+    if (url.pathname === '/hang') return outbound;
+    options.signal.addEventListener('abort', () => incoming.destroy(new Error('aborted')), {
+      once: true,
+    });
+    if (!moved) streams.push(incoming);
+    queueMicrotask(() => callback(incoming));
+    return outbound;
+  }) as unknown as NonNullable<Parameters<typeof safeRemoteFetch>[2]>['request'];
+  const validate = async (value: string) => ({ url: new URL(value), address: '93.184.216.34' });
+  const open = async (path: string, accept = 'application/json, text/event-stream') =>
+    (
+      await safeRemoteFetch(
+        `https://mcp.fixture.example${path}`,
+        { method: 'POST', body: '{}', headers: { accept } },
+        { validate, request },
+      )
+    ).body!.getReader();
+  const decoder = new TextDecoder();
+  for (const path of ['/', '/moved']) {
+    const progress = await open(path);
+    const stream = streams.at(-1)!;
+    for (let minute = 0; minute < 20; minute += 5) {
+      stream.write(`event: progress\ndata: ${minute}\n\n`);
+      assert.equal(
+        decoder.decode((await progress.read()).value),
+        `event: progress\ndata: ${minute}\n\n`,
+      );
+      t.mock.timers.tick(5 * 60_000);
+    }
+    stream.end('event: result\n\n');
+    assert.equal(decoder.decode((await progress.read()).value), 'event: result\n\n');
+    assert.equal((await progress.read()).done, true);
+  }
+  const silent = await open('/');
+  t.mock.timers.tick(10 * 60_000);
+  await assert.rejects(silent.read(), /sent nothing for 10 minutes/);
+  const hanging = open('/hang');
+  await new Promise((resolve) => setImmediate(resolve));
+  t.mock.timers.tick(10 * 60_000);
+  await assert.rejects(hanging, /sent nothing for 10 minutes/);
+  const events = await open('/');
+  const eventStream = streams.at(-1)!;
+  for (let minute = 0; minute < 90; minute += 5) {
+    eventStream.write('event: progress\n\n');
+    await events.read();
+    t.mock.timers.tick(5 * 60_000);
+  }
+  eventStream.end();
+  assert.equal((await events.read()).done, true);
+  for (const [path, accept] of [
+    ['/export', undefined],
+    ['/', 'application/json'],
+  ] as const) {
+    const trickle = await open(path, accept);
+    for (let minute = 0; minute < 60; minute += 5) {
+      streams.at(-1)!.write('x');
+      await trickle.read();
+      t.mock.timers.tick(5 * 60_000);
+    }
+    await assert.rejects(trickle.read(), /did not finish within an hour/);
+  }
+});
+
+test(
+  'connection failures expose bounded recovery errors and require a manual retry',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const { IntegrationConnectionError } = await import('../src/ports/integrations.ts');
+    const f = await appsFixture(t);
+    const authorize = f.session.authorize;
+    const privateValue = 'synthetic-private-provider-key';
+    let failure: Error | undefined;
+    let phase: 'session' | 'link' = 'session';
+    let sessions = 0;
+    let authorizations = 0;
+    f.provider.createSession = async () => {
+      sessions++;
+      if (failure && phase === 'session') throw failure;
+      return f.session;
+    };
+    f.session.authorize = async (...args) => {
+      authorizations++;
+      if (failure) throw failure;
+      return authorize(...args);
+    };
+    const connect = () =>
+      f.app.inject({
+        method: 'POST',
+        url: '/api/apps/gmail/connect',
+        payload: { returnTo: 'window' },
+      });
+    const pending = async () =>
+      Number((await f.pool.query('SELECT count(*) FROM app_connections')).rows[0].count);
+    phase = 'link';
+    failure = Object.assign(new IntegrationConnectionError('timeout', phase), {
+      cause: new Error(privateValue),
+      response: { body: privateValue },
+    });
+    const classified = await connect();
+    assert.doesNotMatch(classified.body, new RegExp(privateValue));
+    assert.equal(sessions, 1);
+    assert.equal(authorizations, 1);
+    assert.equal(await pending(), 0);
+    phase = 'session';
+    failure = Object.assign(new Error(privateValue), { statusCode: 401, code: privateValue });
+    const beforeFailure = sessions;
+    const unknown = await connect();
+    assert.doesNotMatch(unknown.body, new RegExp(privateValue));
+    assert.equal(sessions, beforeFailure + 1);
+    assert.equal(await pending(), 0);
+    failure = undefined;
+    const retried = await connect();
+    assert.equal(retried.statusCode, 200, retried.body);
+    assert.equal(sessions, beforeFailure + 2);
+    assert.equal(await pending(), 1);
+  },
+);
+
+test(
+  'approved actions refuse an account that became inactive or was revoked during session creation',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const owner = 'local-development';
+    const captured: import('../src/server/analytics.ts').AnalyticsEvent[] = [];
+    const f = await appsFixture(t, {}, { analytics: (event) => captured.push(event) });
+    f.provider.supportedServices = [...integrationServiceIds, 'github'];
+    await f.pool.query(
+      `INSERT INTO app_connections(owner_id,slug,pending_account_id,callback_hash,callback_expires,provider_id)
+       VALUES('another-owner','github','foreign-abandoned','foreign-hash',now()-interval '1 minute','fixture')`,
+    );
+    const connected = await f.connect('github');
+    assert.equal(
+      (
+        await f.pool.query(
+          "SELECT 1 FROM app_connections WHERE pending_account_id='foreign-abandoned'",
+        )
+      ).rowCount,
+      1,
+    );
+    const prepared = await f.service.prepare(owner, 'GITHUB_LIST_REPOSITORIES', {
+      connectionId: connected.connectionId,
+    });
+    for (const phase of ['session startup', 'before dispatch', 'after dispatch'])
+      await t.test(`approved action Stop during ${phase} keeps its dispatch outcome`, async () => {
+        const controller = new AbortController();
+        const stop = new Error('Synthetic boundary stop.');
+        const createSession = f.provider.createSession;
+        const execute = f.session.execute;
+        const before = f.executed.length;
+        f.provider.createSession = async (...args) => {
+          const session = await createSession(...args);
+          if (phase === 'session startup') controller.abort(stop);
+          return session;
+        };
+        f.session.execute = async (...args) => {
+          const result = await execute(...args);
+          if (phase === 'after dispatch') {
+            controller.abort(stop);
+            controller.signal.throwIfAborted();
+          }
+          return result;
+        };
+        try {
+          await assert.rejects(
+            f.service.executeApproved(
+              owner,
+              'GITHUB_LIST_REPOSITORIES',
+              prepared,
+              undefined,
+              controller.signal,
+              undefined,
+              async () => {
+                if (phase === 'before dispatch') controller.abort(stop);
+              },
+            ),
+            (error: Error & { notRun?: boolean }) => {
+              assert.match(error.message, /Synthetic boundary stop/);
+              assert.equal(error.notRun === true, phase !== 'after dispatch');
+              return true;
+            },
+          );
+          assert.equal(f.executed.length, before + (phase === 'after dispatch' ? 1 : 0));
+        } finally {
+          f.provider.createSession = createSession;
+          f.session.execute = execute;
+        }
+      });
+    await t.test('beforeDispatch abort emits no service_used event and marks notRun', async () => {
+      const beforeEvents = captured.filter((event) => event.event === 'service_used').length;
+      const beforeExecutions = f.executed.length;
+      await assert.rejects(
+        f.service.executeApproved(
+          owner,
+          'GITHUB_LIST_REPOSITORIES',
+          prepared,
+          undefined,
+          undefined,
+          undefined,
+          async () => {
+            throw Object.assign(new Error('Synthetic retry blocked before dispatch.'), {
+              status: 429,
+            });
+          },
+        ),
+        (error: Error & { notRun?: boolean; upstreamStatus?: number }) => {
+          assert.match(error.message, /Synthetic retry blocked before dispatch/);
+          assert.equal(error.notRun, true);
+          assert.equal(error.upstreamStatus, 429);
+          return true;
+        },
+      );
+      const refused = new ScheduledAppReadError(
+        'The connection service refused the scheduled read.',
+      );
+      await assert.rejects(
+        f.service.executeApproved(
+          owner,
+          'GITHUB_LIST_REPOSITORIES',
+          prepared,
+          undefined,
+          undefined,
+          undefined,
+          async () => {
+            throw refused;
+          },
+        ),
+        (error: unknown) => {
+          assert.equal(error, refused);
+          assert.equal(error instanceof ScheduledAppReadError, true);
+          assert.equal((error as ScheduledAppReadError).refused, true);
+          assert.equal((error as { notRun?: boolean }).notRun, true);
+          return true;
+        },
+      );
+      assert.equal(f.executed.length, beforeExecutions);
+      assert.equal(captured.filter((event) => event.event === 'service_used').length, beforeEvents);
+    });
+    await t.test('beforeDispatch ScheduledAppReadError is rethrown unchanged', async () => {
+      const beforeExecutions = f.executed.length;
+      const unresolved = new ScheduledAppReadError('Synthetic scheduled read unresolved.');
+      await assert.rejects(
+        f.service.executeApproved(
+          owner,
+          'GITHUB_LIST_REPOSITORIES',
+          prepared,
+          undefined,
+          undefined,
+          undefined,
+          async () => {
+            throw unresolved;
+          },
+        ),
+        (error: unknown) => {
+          assert.equal(error, unresolved);
+          assert.ok(error instanceof ScheduledAppReadError);
+          return true;
+        },
+      );
+      assert.equal(f.executed.length, beforeExecutions);
+    });
+    await t.test(
+      'scheduled SEARCH_TOOLS retry calls beforeDispatch and stops without calling session.search when a Composio pause starts',
+      async () => {
+        const originalCreateSession = f.provider.createSession;
+        const originalSearch = f.session.search;
+        let paused = false;
+        let searchCalls = 0;
+        const unresolved = new ScheduledAppReadError(
+          'The connection service paused before the scheduled search retry.',
+        );
+        f.provider.createSession = async (...args) => {
+          const session = await originalCreateSession(...args);
+          paused = true;
+          return session;
+        };
+        f.session.search = async (...args) => {
+          searchCalls++;
+          return originalSearch(...args);
+        };
+        try {
+          await assert.rejects(
+            f.service.execute(
+              owner,
+              'SEARCH_TOOLS',
+              { query: 'GITHUB_LIST_REPOSITORIES' },
+              undefined,
+              undefined,
+              undefined,
+              'read',
+              false,
+              async () => {
+                if (paused) throw unresolved;
+              },
+            ),
+            (error: unknown) => {
+              assert.equal(error, unresolved);
+              assert.ok(error instanceof ScheduledAppReadError);
+              assert.equal((error as { notRun?: boolean }).notRun, true);
+              return true;
+            },
+          );
+          assert.equal(searchCalls, 0);
+        } finally {
+          f.provider.createSession = originalCreateSession;
+          f.session.search = originalSearch;
+        }
+      },
+    );
+    const execute = f.session.execute;
+    for (const status of [400, 429, 503]) {
+      f.session.execute = async () => {
+        throw Object.assign(new Error('Synthetic upstream failure.'), { status });
+      };
+      await assert.rejects(
+        f.service.executeApproved(owner, 'GITHUB_LIST_REPOSITORIES', prepared),
+        (error: Error & { statusCode?: number; upstreamStatus?: number }) => {
+          assert.equal(error.statusCode, 502);
+          assert.equal(error.upstreamStatus, status);
+          return true;
+        },
+      );
+    }
+    f.session.execute = execute;
+    const executions = f.executed.length;
+    await f.pool.query('UPDATE app_connections SET account_active=false WHERE id=$1', [
+      connected.connectionId,
+    ]);
+    await assert.rejects(f.service.executeApproved(owner, 'GITHUB_LIST_REPOSITORIES', prepared), {
+      statusCode: 404,
+      notRun: true,
+    });
+    await f.pool.query('UPDATE app_connections SET account_active=true WHERE id=$1', [
+      connected.connectionId,
+    ]);
+    const createSession = f.provider.createSession;
+    f.provider.createSession = async (...args) => {
+      const session = await createSession(...args);
+      await f.pool.query('UPDATE app_connections SET revoked=true WHERE id=$1', [
+        connected.connectionId,
+      ]);
+      return session;
+    };
+    await assert.rejects(f.service.executeApproved(owner, 'GITHUB_LIST_REPOSITORIES', prepared), {
+      statusCode: 404,
+      notRun: true,
+    });
+    assert.equal(f.executed.length, executions);
+    await f.pool.query('DELETE FROM app_connections WHERE id=$1', [connected.connectionId]);
+    const sessions = f.sessions.length;
+    await assert.rejects(f.service.executeApproved(owner, 'GITHUB_LIST_REPOSITORIES', prepared), {
+      statusCode: 404,
+      notRun: true,
+    });
+    assert.equal(f.sessions.length, sessions);
+    assert.equal(f.executed.length, executions);
+  },
+);
+
+test(
+  'source identity survives a login refresh and rejects an in-flight account swap',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const captured: import('../src/server/analytics.ts').AnalyticsEvent[] = [];
+    const f = await appsFixture(t, {}, { analytics: (event) => captured.push(event) });
+    const connected = await f.connect('gmail');
+    assert.ok(connected.connectionId);
+    const { identity } = createComposioProvider({
+      proxy: composioProxyFixture({} as Composio),
+    }).activity!.gmail;
+    const gmail = { read: async () => ({ records: [] }), identity };
+    f.provider.activity = { gmail };
+    await f.pool.query(
+      "UPDATE app_connections SET account_email='owner@example.test' WHERE id=$1",
+      [connected.connectionId],
+    );
+    const first = (await f.service.activitySources())[0];
+    assert.ok(first.revision);
+    assert.equal(first.changeToken, undefined);
+    assert.equal(first.eventDriven, true);
+    await f.pool.query(
+      'UPDATE app_connections SET inbox_failed=true,triggers_enabled=false,trigger_id=NULL WHERE id=$1',
+      [connected.connectionId],
+    );
+    const degraded = (await f.service.activitySources())[0];
+    assert.equal(degraded.active, true);
+    assert.equal(degraded.changeToken, undefined);
+    assert.equal(degraded.eventDriven, false);
+    await f.pool.query(
+      'UPDATE app_connections SET inbox_failed=false,inbox_reconnect_required=true WHERE id=$1',
+      [connected.connectionId],
+    );
+    assert.equal((await f.service.activitySources())[0].changeToken, undefined);
+    await f.pool.query(
+      'UPDATE app_connections SET inbox_reconnect_required=false,watch_requested=false WHERE id=$1',
+      [connected.connectionId],
+    );
+    assert.equal((await f.service.activitySources())[0].active, false);
+    await f.pool.query('UPDATE app_connections SET watch_requested=true WHERE id=$1', [
+      connected.connectionId,
+    ]);
+
+    await f.pool.query('UPDATE app_connections SET account_active=false WHERE id=$1', [
+      connected.connectionId,
+    ]);
+    const expired = (await f.service.activitySources())[0];
+    assert.equal(expired.revision, first.revision);
+    assert.equal(expired.active, false);
+    assert.equal(
+      (await f.service.connectedApps()).some((app) => app.connectionId === connected.connectionId),
+      false,
+    );
+    await f.pool.query(
+      "UPDATE app_connections SET account_active=true,account_id='replacement-physical-id' WHERE id=$1",
+      [connected.connectionId],
+    );
+    const refreshed = (await f.service.activitySources())[0];
+    assert.equal(refreshed.revision, first.revision);
+    assert.equal(refreshed.active, true);
+    await f.service.readActivity(
+      { connectionId: connected.connectionId, revision: first.revision },
+      new AbortController().signal,
+    );
+    gmail.read = async () => {
+      await f.pool.query(
+        "UPDATE app_connections SET account_id='another-physical-id' WHERE id=$1",
+        [connected.connectionId],
+      );
+      return { records: [] };
+    };
+    await assert.rejects(
+      f.service.readActivity(
+        { connectionId: connected.connectionId, revision: first.revision },
+        new AbortController().signal,
+      ),
+      /changed during/,
+    );
+    await f.pool.query(
+      "UPDATE app_connections SET account_email='different@example.test' WHERE id=$1",
+      [connected.connectionId],
+    );
+    assert.notEqual((await f.service.activitySources())[0].revision, first.revision);
+    await assert.rejects(
+      f.service.readActivity(
+        { connectionId: connected.connectionId, revision: first.revision },
+        new AbortController().signal,
+      ),
+      /changed before/,
+    );
+    const reads = captured.filter((event) => event.event === 'service_used');
+    assert.equal(reads.length, 2);
+    assert.equal(reads[0]!.properties.app, 'gmail');
+    assert.equal(reads[0]!.properties.outcome, 'succeeded');
+    assert.equal(reads[1]!.properties.outcome, 'failed');
+    for (const value of ['owner@example.test', 'replacement-physical-id', connected.connectionId])
+      assert.equal(JSON.stringify(reads).includes(value), false);
+  },
+);
+
+async function withinMockedTime<T>(t: TestContext, limit: number, start: () => Promise<T>) {
+  const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await turn();
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    let pending = true;
+    const work = start().finally(() => {
+      pending = false;
+    });
+    work.catch(() => {});
+    let elapsed = 0;
+    for (await turn(); pending && elapsed < limit; await turn()) {
+      t.mock.timers.tick(250);
+      elapsed += 250;
+    }
+    assert.equal(pending, false);
+    assert.ok(elapsed < limit);
+    return await work;
+  } finally {
+    t.mock.timers.reset();
+  }
+}
+
+test('proactive readers use fixed GET paths, preserve pages, and check exact source state', async (t) => {
+  const { composioActivity } = await import('../src/providers/composio/activity.ts');
+  const readActivity = async (
+    client: Pick<Composio['tools'], 'proxyExecute'>,
+    service: string,
+    accountId: string,
+    input: { ids?: string[]; cursor?: string; asOf?: string },
+    signal: AbortSignal,
+  ) => {
+    const readers = composioActivity(client);
+    if (!Object.hasOwn(readers, service)) throw new Error('This source has no reader.');
+    return readers[service].read(accountId, input, signal);
+  };
+  const calls: Array<{
+    endpoint: string;
+    method: string;
+    parameters?: Array<{ name: string; value: unknown }>;
+  }> = [];
+  const message = (id: string, at: number, labels: string[]) => ({
+    id,
+    internalDate: String(at),
+    labelIds: labels,
+    payload: {
+      mimeType: 'text/plain',
+      headers: [
+        { name: 'From', value: 'sender@example.test' },
+        { name: 'Subject', value: 'Fixture request' },
+      ],
+      body: { data: Buffer.from('Please review the synthetic plan.').toString('base64url') },
+    },
+  });
+  let fail = false;
+  let failStatus = 503;
+  const proxyExecute = async (input: Parameters<Composio['tools']['proxyExecute']>[0]) => {
+    assert.equal(input.method, 'GET');
+    assert.equal(input.connectedAccountId, 'fixture-account');
+    calls.push(input);
+    if (fail)
+      return {
+        status: failStatus,
+        data: {
+          error: {
+            message: 'Synthetic upstream reason.',
+            status: 'UPSTREAM_FAILURE',
+            token: 'synthetic-source-secret',
+          },
+          content: 'Synthetic unrelated private response content.',
+        },
+      };
+    if (input.endpoint.endsWith('/missing')) return { status: 404, data: {} };
+    if (input.endpoint.endsWith('/threads'))
+      return { status: 200, data: { threads: [{ id: 'thread1' }], nextPageToken: 'page2' } };
+    if (input.endpoint.endsWith('/thread1'))
+      return {
+        status: 200,
+        data: {
+          id: 'thread1',
+          messages: [
+            message('sent', 2000, ['SENT']),
+            message('received', 1000, ['INBOX']),
+            message('draft', 3000, ['DRAFT']),
+          ],
+        },
+      };
+    if (input.endpoint.includes('/messages/')) {
+      const messageId = input.endpoint.split('/').at(-1)!;
+      return {
+        status: 200,
+        data: message(
+          messageId,
+          messageId === 'sent' ? 2000 : 1000,
+          messageId === 'sent' ? ['SENT'] : ['INBOX'],
+        ),
+      };
+    }
+    if (input.endpoint.endsWith('/cancelled'))
+      return { status: 200, data: { id: 'cancelled', status: 'cancelled' } };
+    throw new Error('Unexpected endpoint.');
+  };
+  const client = { proxyExecute } as unknown as Pick<Composio['tools'], 'proxyExecute'>;
+  const read = (service: string, input: { ids?: string[]; cursor?: string; asOf?: string }) =>
+    readActivity(client, service, 'fixture-account', input, new AbortController().signal);
+  const first = await read('gmail', { asOf: '2026-10-23T12:00:00.000Z' });
+  assert.equal(first.nextCursor, 'page2');
+  assert.equal(first.records[0].available, true);
+  assert.equal((first.records[0].data.messages as Array<{ sent: boolean }>).at(-1)!.sent, true);
+  assert.equal((first.records[0].data.messages as unknown[]).length, 1);
+  const second = await read('gmail', {
+    cursor: first.nextCursor,
+    asOf: '2026-10-23T12:00:00.000Z',
+  });
+  assert.equal(second.records[0].version, first.records[0].version);
+  assert.ok(JSON.stringify(calls).includes('page2'));
+  assert.equal((await read('gmail', { ids: ['missing'] })).records[0].available, false);
+  assert.equal((await read('gmail', { ids: ['thread1'] })).records[0].available, true);
+  assert.ok(
+    calls
+      .filter((call) => call.endpoint.includes('/threads/'))
+      .every(
+        (call) =>
+          !call.parameters?.some(
+            (parameter) => parameter.name === 'format' && parameter.value === 'full',
+          ),
+      ),
+  );
+  assert.equal(
+    (await read('googlecalendar', { ids: ['cancelled'] })).records[0].data.status,
+    'cancelled',
+  );
+  assert.ok(
+    calls.every((call) =>
+      ['https://gmail.googleapis.com', 'https://www.googleapis.com'].includes(
+        new URL(call.endpoint).origin,
+      ),
+    ),
+  );
+  const before = calls.length;
+  for (const id of ['../messages/send', 'id?alt=media', 'https://evil.example'])
+    await assert.rejects(read('gmail', { ids: [id] }));
+  await assert.rejects(read('unknown', {}));
+  await assert.rejects(readActivity(client, 'gmail', 'fixture-account', {}, AbortSignal.abort()));
+  assert.equal(calls.length, before);
+  fail = true;
+  for (const status of [401, 403, 429, 503]) {
+    failStatus = status;
+    await assert.rejects(read('gmail', {}), (error: Error & { status?: number }) => {
+      assert.equal(error.status, status);
+      assert.ok(error.message.includes(String(status)));
+      assert.match(error.message, /Synthetic upstream reason/);
+      assert.doesNotMatch(error.message, /synthetic-source-secret|unrelated private/);
+      return true;
+    });
+  }
+  const isolatedCalls: Array<Parameters<Composio['tools']['proxyExecute']>[0]> = [];
+  let recordFailureStatus = 400;
+  const isolated = {
+    proxyExecute: async (input: Parameters<Composio['tools']['proxyExecute']>[0]) => {
+      isolatedCalls.push(input);
+      const item = input.endpoint.split('/').at(-1)!;
+      if (item === 'threads')
+        return {
+          status: 200,
+          data: {
+            threads: [{ id: 'bad' }, { id: 'large' }, { id: 'good' }],
+            nextPageToken: 'next-page',
+          },
+        };
+      if (item === 'bad') return { status: recordFailureStatus, data: {} };
+      if (input.endpoint.includes('/messages/')) {
+        const full = input.parameters?.some(
+          (parameter) => parameter.name === 'format' && parameter.value === 'full',
+        );
+        return {
+          status: 200,
+          data:
+            item === 'large1000' && full
+              ? { ...message(item, 1000, []), oversized: 'x'.repeat(1_000_001) }
+              : message(item, 1000, []),
+        };
+      }
+      return {
+        status: 200,
+        data: {
+          id: item,
+          historyId: 'history-one',
+          messages:
+            item === 'large'
+              ? Array.from({ length: 1001 }, (_, i) => ({
+                  id: `large${i}`,
+                  internalDate: String(i + 1),
+                  labelIds: ['INBOX'],
+                }))
+              : [{ id: 'good-message', internalDate: '1000', labelIds: ['INBOX'] }],
+        },
+      };
+    },
+  } as unknown as Pick<Composio['tools'], 'proxyExecute'>;
+  const partial = await readActivity(
+    isolated,
+    'gmail',
+    'fixture-account',
+    {},
+    new AbortController().signal,
+  );
+  assert.equal(partial.nextCursor, 'next-page');
+  assert.equal(partial.records.find((record) => record.id === 'bad')?.error, 'unavailable');
+  assert.equal(partial.records.find((record) => record.id === 'large')?.available, true);
+  assert.equal(partial.records.find((record) => record.id === 'good')?.available, true);
+  for (const status of [429, 503]) {
+    recordFailureStatus = status;
+    await assert.rejects(
+      readActivity(
+        isolated,
+        'gmail',
+        'fixture-account',
+        { ids: ['bad'] },
+        new AbortController().signal,
+      ),
+      (error: Error & { status?: number }) => {
+        assert.equal(error.status, status);
+        assert.ok(error.message.includes(String(status)));
+        return true;
+      },
+    );
+  }
+  assert.ok(
+    isolatedCalls
+      .filter((call) => call.endpoint.includes('/threads/'))
+      .every(
+        (call) =>
+          !call.parameters?.some(
+            (parameter) => parameter.name === 'format' && parameter.value === 'full',
+          ),
+      ),
+  );
+  const exact = await readActivity(
+    isolated,
+    'gmail',
+    'fixture-account',
+    { ids: ['large', 'good'] },
+    new AbortController().signal,
+  );
+  assert.equal(exact.records.find((record) => record.id === 'large')?.error, 'unavailable');
+  assert.equal(exact.records.find((record) => record.id === 'good')?.available, true);
+  for (const status of [429, 503]) {
+    let entered!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let activeSignal: AbortSignal | undefined;
+    const stop = new AbortController();
+    const interrupted = {
+      proxyExecute: async (
+        input: Parameters<Composio['tools']['proxyExecute']>[0],
+        options?: { signal?: AbortSignal },
+      ) => {
+        if (input.endpoint.endsWith('/bad')) {
+          await pending;
+          return { status, data: {} };
+        }
+        activeSignal = options?.signal;
+        entered();
+        return new Promise<never>(() => {});
+      },
+    } as unknown as Pick<Composio['tools'], 'proxyExecute'>;
+    try {
+      await assert.rejects(
+        readActivity(
+          interrupted,
+          'gmail',
+          'fixture-account',
+          { ids: ['bad', 'waiting'] },
+          stop.signal,
+        ),
+        (error: Error & { status?: number }) => error.status === status,
+      );
+      assert.equal(activeSignal?.aborted, true);
+    } finally {
+      stop.abort();
+    }
+  }
+  const slow = {
+    proxyExecute: async (input: Parameters<Composio['tools']['proxyExecute']>[0]) => {
+      if (input.endpoint.endsWith('/threads'))
+        return {
+          status: 200,
+          data: { threads: [{ id: 'slow' }, { id: 'good' }], nextPageToken: 'after-slow' },
+        };
+      if (input.endpoint.endsWith('/slow')) return new Promise<never>(() => {});
+      return isolated.proxyExecute(input);
+    },
+  } as unknown as Pick<Composio['tools'], 'proxyExecute'>;
+  const started = performance.now();
+  const recovered = await withinMockedTime(t, 10000, () =>
+    readActivity(slow, 'gmail', 'fixture-account', {}, new AbortController().signal),
+  );
+  assert.ok(performance.now() - started < 10000);
+  assert.equal(recovered.records.find((record) => record.id === 'slow')?.error, 'unavailable');
+  assert.equal(recovered.records.find((record) => record.id === 'good')?.available, true);
+  assert.equal(recovered.nextCursor, 'after-slow');
+});
+
+test('generic source privacy checks hide access mail and cannot delay Stop', async (t) => {
+  const { createObservationSources } = await import('../src/server/observation-sources.ts');
+  const secret = 'synthetic-known-source-secret';
+  const analytics: import('../src/server/analytics.ts').AnalyticsEvent[] = [];
+  let release: () => void = () => {};
+  let begin: () => void = () => {};
+  let hold = false;
+  let entered = new Promise<void>((resolve) => {
+    begin = resolve;
+  });
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const source = createObservationSources(
+    [
+      {
+        id: 'records',
+        sources: async () => [
+          {
+            id: 'feed',
+            label: 'Private feed',
+            description: 'Read current records.',
+            revision: 'v1',
+            readable: true,
+          },
+        ],
+        read: async () => ({
+          records: [
+            {
+              id: 'item/1',
+              version: 'v1',
+              available: true,
+              data: {
+                note: secret,
+                mail: {
+                  id: 'access/1',
+                  from: 'sender@example.test',
+                  subject: 'Sign in',
+                  text: 'Your synthetic sign-in code is 843921. ' + secret,
+                },
+                padding1: 'x'.repeat(64000),
+                padding2: 'y'.repeat(64000),
+                padding3: 'z'.repeat(64000),
+              },
+            },
+          ],
+        }),
+      },
+    ],
+    {
+      secrets: [secret],
+      analytics: (event) => analytics.push(event),
+      check: async (mail) => {
+        assert.equal(JSON.stringify(mail).includes(secret), false);
+        begin();
+        if (hold) await pending;
+        return mail.map(() => true);
+      },
+    },
+  );
+  const result = await source.read({ sourceId: 'records:feed' }, new AbortController().signal);
+  assert.equal(JSON.stringify(result).includes(secret), false);
+  assert.equal(JSON.stringify(result).includes('843921'), false);
+  assert.match(JSON.stringify(result), /content is private/);
+  assert.equal(analytics.length, 1);
+  assert.deepEqual(analytics[0], {
+    event: 'source_read',
+    properties: {
+      source_type: 'other',
+      operation: 'records',
+      outcome: 'succeeded',
+      duration_ms: (analytics[0] as any).properties.duration_ms,
+      record_count: 1,
+      unavailable_count: 0,
+    },
+  });
+  assert.ok(Number((analytics[0] as any).properties.duration_ms) >= 0);
+  for (const value of [secret, 'records:feed', 'Private feed', '843921', 'item/1'])
+    assert.equal(JSON.stringify(analytics).includes(value), false);
+  hold = true;
+  entered = new Promise<void>((resolve) => {
+    begin = resolve;
+  });
+  const controller = new AbortController();
+  const stopped = source.read({ sourceId: 'records:feed' }, controller.signal);
+  await entered;
+  controller.abort();
+  await assert.rejects(stopped);
+  assert.equal(analytics.length, 2);
+  assert.equal((analytics[1] as any).properties.outcome, 'cancelled');
+  release();
+  await Promise.resolve();
+  assert.equal(analytics.length, 2);
+  const recovering = createObservationSources(
+    [
+      {
+        id: 'mail',
+        sources: async () => [
+          {
+            id: 'feed',
+            label: 'Synthetic feed',
+            description: 'Read current records.',
+            revision: 'one',
+            readable: true,
+          },
+        ],
+        read: async () => ({
+          records: ['slow', 'ready'].map((id) => ({
+            id,
+            version: 'v1',
+            available: true,
+            data: {
+              from: id + '@example.test',
+              subject: 'Synthetic request',
+              text: 'Please review this item.',
+            },
+          })),
+          nextCursor: 'second-page',
+        }),
+      },
+    ],
+    {
+      check: async (mail) =>
+        mail.some((email) => email.from.startsWith('slow'))
+          ? new Promise<Array<boolean>>(() => {})
+          : mail.map(() => false),
+    },
+  );
+  const started = Date.now();
+  const page = await withinMockedTime(t, 15000, () =>
+    recovering.read({ sourceId: 'mail:feed' }, new AbortController().signal),
+  );
+  assert.equal(page.nextCursor, 'second-page');
+  assert.equal(page.records.find((record) => record.id === 'slow')?.error, 'unavailable');
+  assert.equal(page.records.find((record) => record.id === 'ready')?.available, true);
+  assert.ok(Date.now() - started < 15000);
+});
+
+test(
+  'cheap source changes keep stable tokens and reject failures and account races',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    let removed = '';
+    const f = await appsFixture(
+      t,
+      {},
+      {
+        removeActivity: async (id, client) => {
+          const current = (
+            await client.query('SELECT revoked FROM app_connections WHERE id=$1', [id])
+          ).rows[0];
+          assert.equal(current.revoked, true);
+          removed = id;
+        },
+      },
+    );
+    const account = await f.connect('googlecalendar');
+    const calendar: import('../src/ports/integrations.ts').ActivityReader = {
+      read: async () => ({ records: [] }),
+    };
+    f.provider.activity = { googlecalendar: calendar };
+    let calls = 0;
+    let token = 'version-one';
+    let fail = false;
+    let swap = false;
+    let changedConfiguration = false;
+    calendar.changeToken = async (accountId) => {
+      calls++;
+      assert.equal(accountId, account.accountId);
+      if (changedConfiguration) {
+        await f.pool.query(
+          "UPDATE app_connections SET configuration_id='replacement-config' WHERE id=$1",
+          [account.connectionId],
+        );
+        throw new Error('The previous configuration failed late.');
+      }
+      if (fail) throw new Error('Synthetic outage');
+      if (swap)
+        await f.pool.query("UPDATE app_connections SET account_id='replacement' WHERE id=$1", [
+          account.connectionId,
+        ]);
+      return token;
+    };
+    const age = () =>
+      f.pool.query(
+        "UPDATE app_connections SET activity_poll_at=now()-interval '1 minute' WHERE id=$1",
+        [account.connectionId],
+      );
+    await f.service.pollActivityChanges();
+    const first = (await f.service.activitySources())[0];
+    assert.equal(first.changeToken, 'version-one');
+    assert.equal(first.eventDriven, true);
+    await f.service.pollActivityChanges();
+    assert.equal(calls, 1);
+    await age();
+    await f.service.pollActivityChanges();
+    assert.equal((await f.service.activitySources())[0].changeToken, first.changeToken);
+    fail = true;
+    await age();
+    await f.service.pollActivityChanges();
+    assert.equal((await f.service.activitySources())[0].active, false);
+    fail = false;
+    token = 'version-two';
+    await age();
+    await f.service.pollActivityChanges();
+    assert.equal((await f.service.activitySources())[0].active, true);
+    assert.equal((await f.service.activitySources())[0].changeToken, token);
+    changedConfiguration = true;
+    await age();
+    await f.service.pollActivityChanges();
+    assert.equal((await f.service.activitySources())[0].active, true);
+    changedConfiguration = false;
+    await f.pool.query('UPDATE app_connections SET configuration_id=NULL WHERE id=$1', [
+      account.connectionId,
+    ]);
+    swap = true;
+    token = 'wrong-account';
+    await age();
+    await f.service.pollActivityChanges();
+    assert.equal((await f.service.activitySources())[0].changeToken, 'version-two');
+    await f.pool.query('UPDATE app_connections SET account_id=$2 WHERE id=$1', [
+      account.connectionId,
+      account.accountId,
+    ]);
+    const response = await f.app.inject({
+      method: 'POST',
+      url: `/api/apps/googlecalendar/accounts/${account.connectionId}/disconnect`,
+    });
+    assert.equal(response.statusCode, 200, response.body);
+    assert.equal(removed, account.connectionId);
+    assert.equal((await f.service.activitySources()).length, 0);
+  },
+);
+
+test(
+  'inactive saved accounts require reconnect and recover automatically during tool search',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const f = await appsFixture(t, {});
+    const account = await f.connect('gmail');
+    await f.pool.query(
+      "UPDATE app_connections SET account_active=false,account_checked_at=now()-interval '2 minutes' WHERE id=$1",
+      [account.connectionId],
+    );
+    const inactiveList = await f.service.list('local-development', { refresh: false });
+    const inactive = inactiveList.find((item) => item.connectionId === account.connectionId);
+    assert.equal(inactive?.status, 'disconnected');
+    assert.equal(inactive?.reconnectRequired, true);
+    let remoteActive = false;
+    let inspections = 0;
+    f.provider.inspectAccount = async () => {
+      inspections++;
+      return {
+        active: remoteActive,
+        service: 'gmail',
+        accountName: 'Synthetic Mail',
+        accountEmail: 'synthetic@example.test',
+      };
+    };
+    await assert.rejects(
+      f.service.execute('local-development', 'SEARCH_TOOLS', {
+        query: 'GMAIL_FETCH_EMAILS',
+        connectionId: account.connectionId,
+      }),
+      /This connected account is inactive\. Reconnect it before using it again\./,
+    );
+    assert.equal(inspections, 1);
+    f.provider.inspectAccount = async () => {
+      inspections++;
+      throw new IntegrationConnectionError(
+        'unavailable',
+        'session',
+        503,
+        'security_service_unavailable',
+      );
+    };
+    await assert.rejects(
+      f.service.execute('local-development', 'SEARCH_TOOLS', {
+        query: 'GMAIL_FETCH_EMAILS',
+        connectionId: account.connectionId,
+      }),
+      (error: Error & { upstreamStatus?: number; code?: string }) => {
+        assert.equal(error.upstreamStatus, 503);
+        assert.equal(error.code, 'security_service_unavailable');
+        return true;
+      },
+    );
+    assert.equal(inspections, 2);
+    f.provider.inspectAccount = async () => {
+      inspections++;
+      return {
+        active: remoteActive,
+        service: 'gmail',
+        accountName: 'Synthetic Mail',
+        accountEmail: 'synthetic@example.test',
+      };
+    };
+    remoteActive = true;
+    const recovered = (await f.service.execute('local-development', 'SEARCH_TOOLS', {
+      query: 'GMAIL_FETCH_EMAILS',
+      connectionId: account.connectionId,
+    })) as { accounts: Array<{ connectionId?: string }> };
+    assert.equal(inspections, 3);
+    assert.ok(recovered.accounts.some((entry) => entry.connectionId === account.connectionId));
+    await f.pool.query(
+      "UPDATE app_connections SET account_active=false,account_checked_at=now()-interval '2 minutes' WHERE id=$1",
+      [account.connectionId],
+    );
+    const unscoped = (await f.service.execute('local-development', 'SEARCH_TOOLS', {
+      query: 'GMAIL_FETCH_EMAILS',
+    })) as { accounts: Array<{ connectionId?: string }> };
+    assert.equal(inspections, 4);
+    assert.ok(unscoped.accounts.some((entry) => entry.connectionId === account.connectionId));
+    await f.pool.query(
+      "UPDATE app_connections SET account_active=false,account_checked_at=now()-interval '2 minutes' WHERE id=$1",
+      [account.connectionId],
+    );
+    f.provider.connectionBackoff = () => ({
+      status: 429,
+      code: 'rate_limited',
+      until: Date.now() + 60_000,
+    });
+    const duringBackoff = (await f.service.execute(
+      'local-development',
+      'SEARCH_TOOLS',
+      { query: 'GMAIL_FETCH_EMAILS', connectionId: account.connectionId },
+      undefined,
+      undefined,
+      undefined,
+      'read',
+    )) as { accounts: Array<{ connectionId?: string }> };
+    assert.equal(inspections, 5);
+    assert.ok(duringBackoff.accounts.some((entry) => entry.connectionId === account.connectionId));
+    await f.pool.query(
+      "UPDATE app_connections SET account_active=false,account_checked_at=now()-interval '2 minutes' WHERE id=$1",
+      [account.connectionId],
+    );
+    await assert.rejects(
+      f.service.execute(
+        'local-development',
+        'SEARCH_TOOLS',
+        { query: 'GMAIL_FETCH_EMAILS', connectionId: account.connectionId },
+        undefined,
+        undefined,
+        undefined,
+        'background',
+      ),
+      /rate limiting/,
+    );
+    assert.equal(inspections, 5);
+  },
+);
+
+test(
+  'unscoped tool search isolates toolkit_unavailable and propagates coded 503 refusals on background runs',
+  { skip: !process.env.TEST_DATABASE_URL },
+  async (t) => {
+    const f = await appsFixture(t, {});
+    const gmail = await f.connect('gmail');
+    const calendar = await f.connect('googlecalendar');
+    const broken = await f.connect('slack');
+    const originalCreate = f.provider.createSession;
+    f.provider.createSession = async (ownerId, accounts, signal) => {
+      if ('slack' in accounts)
+        throw new IntegrationConnectionError('permission', 'session', 403, 'toolkit_unavailable');
+      return originalCreate(ownerId, accounts, signal);
+    };
+    f.session.search = async () => ({
+      tools: {
+        GMAIL_FETCH_EMAILS: { description: 'Fetch Gmail messages', parameters: {} },
+        GOOGLECALENDAR_EVENTS_LIST: { description: 'List calendar events', parameters: {} },
+      },
+      suggestions: [],
+    });
+    const isolated = (await f.service.execute('local-development', 'SEARCH_TOOLS', {
+      query: 'morning briefing',
+    })) as { tools: Record<string, unknown>; incomplete?: string };
+    assert.ok('GMAIL_FETCH_EMAILS' in isolated.tools);
+    assert.ok('GOOGLECALENDAR_EVENTS_LIST' in isolated.tools);
+    assert.match(isolated.incomplete ?? '', /toolkit_unavailable/);
+    assert.ok(gmail.connectionId && calendar.connectionId && broken.connectionId);
+
+    const f503 = await appsFixture(t, {});
+    await f503.connect('gmail');
+    f503.provider.createSession = async () => {
+      throw new IntegrationConnectionError(
+        'unavailable',
+        'session',
+        503,
+        'security_service_unavailable',
+      );
+    };
+    const withDiscovered = await createIntegrations(f503.pool, {
+      provider: f503.provider,
+      baseUrl: 'http://127.0.0.1:7310',
+      ownerId: 'local-development',
+      wake: async () => {},
+      discovered: {
+        list: async () => [],
+        search: async () => ({
+          accounts: [
+            {
+              connectionId: randomUUID(),
+              name: 'Synthetic Direct MCP',
+              paths: [{ id: randomUUID(), kind: 'mcp', endpoint: 'https://mcp.example.test' }],
+            },
+          ],
+        }),
+      } as unknown as Parameters<typeof createIntegrations>[1]['discovered'],
+    });
+    try {
+      await assert.rejects(
+        withDiscovered.execute(
+          'local-development',
+          'SEARCH_TOOLS',
+          { query: 'morning briefing' },
+          undefined,
+          undefined,
+          undefined,
+          'background',
+        ),
+        (error: Error & { upstreamStatus?: number; code?: string }) => {
+          assert.equal(error.upstreamStatus, 503);
+          assert.equal(error.code, 'security_service_unavailable');
+          return true;
+        },
+      );
+      f503.provider.connectionBackoff = () => ({
+        until: Date.now() + 60_000,
+        status: 503,
+        code: 'security_service_unavailable' as const,
+      });
+      await assert.rejects(
+        withDiscovered.execute(
+          'local-development',
+          'SEARCH_TOOLS',
+          { query: 'morning briefing' },
+          undefined,
+          undefined,
+          undefined,
+          'background',
+        ),
+        (error: Error & { upstreamStatus?: number; code?: string }) => {
+          assert.equal(error.upstreamStatus, 503);
+          assert.equal(error.code, 'security_service_unavailable');
+          return true;
+        },
+      );
+      f503.provider.connectionBackoff = () => undefined;
+      f503.provider.createSession = async () => {
+        throw new IntegrationConnectionError('unavailable', 'session', 503);
+      };
+      const uncoded = (await withDiscovered.execute(
+        'local-development',
+        'SEARCH_TOOLS',
+        { query: 'morning briefing' },
+        undefined,
+        undefined,
+        undefined,
+        'background',
+      )) as { incomplete?: string; discovered: unknown[] };
+      assert.equal(uncoded.discovered.length, 1);
+      assert.match(uncoded.incomplete ?? '', /HTTP 503/);
+      f503.provider.createSession = async () => {
+        throw new IntegrationConnectionError(
+          'unavailable',
+          'session',
+          503,
+          'security_service_unavailable',
+        );
+      };
+      const foreground = (await withDiscovered.execute(
+        'local-development',
+        'SEARCH_TOOLS',
+        { query: 'morning briefing' },
+        undefined,
+        undefined,
+        undefined,
+        'read',
+      )) as { incomplete?: string; discovered: unknown[] };
+      assert.match(foreground.incomplete ?? '', /security_service_unavailable/);
+      assert.equal(foreground.discovered.length, 1);
+    } finally {
+      await withDiscovered.drain();
+    }
+  },
+);
+
+test('discovered OAuth revoke posts RFC 7009 token revocation and reports unsupported or failed outcomes', async () => {
+  const calls: Array<{ url: string; auth: string | null; body: string }> = [];
+  let status = 200;
+  const oauth = createDiscoveredOAuth(
+    async (input, init) => {
+      const request = new Request(input, init);
+      calls.push({
+        url: request.url,
+        auth: request.headers.get('authorization'),
+        body: await request.text(),
+      });
+      return new Response(null, { status });
+    },
+    async (url) => url,
+  );
+  const baseState = {
+    redirectUri: 'https://nod.example.test/api/apps/callback',
+    clientInformation: { client_id: 'synthetic-client', client_secret: 'synthetic-secret' },
+    tokens: {
+      access_token: 'synthetic-access',
+      refresh_token: 'synthetic-refresh',
+      token_type: 'Bearer',
+    },
+    discovery: {
+      authorizationServerUrl: 'https://auth.example.test',
+      authorizationServerMetadata: {
+        issuer: 'https://auth.example.test',
+        revocation_endpoint: 'https://auth.example.test/revoke',
+      },
+    },
+  };
+
+  assert.deepEqual(await oauth.revoke!('https://mcp.example.test', baseState), {
+    status: 'revoked',
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]?.url, 'https://auth.example.test/revoke');
+  assert.equal(
+    calls[0]?.auth,
+    `Basic ${Buffer.from('synthetic-client:synthetic-secret').toString('base64')}`,
+  );
+  assert.equal(new URLSearchParams(calls[0]?.body).get('token'), 'synthetic-refresh');
+  assert.equal(new URLSearchParams(calls[0]?.body).get('token_type_hint'), 'refresh_token');
+  assert.equal(new URLSearchParams(calls[1]?.body).get('token'), 'synthetic-access');
+  assert.equal(new URLSearchParams(calls[1]?.body).get('token_type_hint'), 'access_token');
+
+  status = 401;
+  const failed = await oauth.revoke!('https://mcp.example.test', baseState);
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.reason, /HTTP 401/);
+  assert.equal(failed.reason.includes('synthetic-secret'), false);
+  assert.equal(failed.reason.includes('synthetic-refresh'), false);
+
+  const withoutEndpoint = {
+    ...baseState,
+    discovery: {
+      authorizationServerUrl: 'https://auth.example.test',
+      authorizationServerMetadata: { issuer: 'https://auth.example.test' },
+    },
+  };
+  assert.deepEqual(await oauth.revoke!('https://mcp.example.test', withoutEndpoint), {
+    status: 'unsupported',
+  });
+});
